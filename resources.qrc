@@ -1,0 +1,45 @@
+<RCC>
+    <qresource prefix="/">
+        <file>logo.svg</file>
+        <file alias="icons/Arch.svg">src/icons/Arch.svg</file>
+        <file alias="icons/Debian.svg">src/icons/Debian.svg</file>
+        <file alias="icons/Fedora.svg">src/icons/Fedora.svg</file>
+        <file alias="icons/FreeBSD.svg">src/icons/FreeBSD.svg</file>
+        <file alias="icons/Gentoo.svg">src/icons/Gentoo.svg</file>
+        <file alias="icons/Linux.svg">src/icons/Linux.svg</file>
+        <file alias="icons/NetBSD.svg">src/icons/NetBSD.svg</file>
+        <file alias="icons/OpenBSD.svg">src/icons/OpenBSD.svg</file>
+        <file alias="icons/Red Hat.svg">src/icons/Red Hat.svg</file>
+        <file alias="icons/TempleOS · 64.svg">src/icons/TempleOS · 64.svg</file>
+        <file alias="icons/Ubuntu.svg">src/icons/Ubuntu.svg</file>
+        <file alias="icons/Windows 10.svg">src/icons/Windows 10.svg</file>
+        <file alias="icons/Windows 11.svg">src/icons/Windows 11.svg</file>
+        <file alias="icons/Windows 2000.svg">src/icons/Windows 2000.svg</file>
+        <file alias="icons/Windows 3.x.svg">src/icons/Windows 3.x.svg</file>
+        <file alias="icons/Windows 7.svg">src/icons/Windows 7.svg</file>
+        <file alias="icons/Windows 8.svg">src/icons/Windows 8.svg</file>
+        <file alias="icons/Windows 8.1.svg">src/icons/Windows 8.1.svg</file>
+        <file alias="icons/Windows 95.svg">src/icons/Windows 95.svg</file>
+        <file alias="icons/Windows 98.svg">src/icons/Windows 98.svg</file>
+        <file alias="icons/Windows Me.svg">src/icons/Windows Me.svg</file>
+        <file alias="icons/Windows Vista.svg">src/icons/Windows Vista.svg</file>
+        <file alias="icons/Windows XP.svg">src/icons/Windows XP.svg</file>
+        <file alias="icons/XNU/Darwin.svg">src/icons/XNU/Darwin.svg</file>
+        <file alias="icons/Unknown.svg">src/icons/Unknown.svg</file>
+        <file alias="icons/DOS.svg">src/icons/DOS.svg</file>
+        <file alias="icons/other/fucs/Create VM.svg">src/icons/other/fucs/Create VM.svg</file>
+        <file alias="icons/other/fucs/Reset.svg">src/icons/other/fucs/Reset.svg</file>
+        <file alias="icons/other/fucs/Settings.svg">src/icons/other/fucs/Settings.svg</file>
+        <file alias="icons/other/fucs/Start.svg">src/icons/other/fucs/Start.svg</file>
+        <file alias="icons/other/fucs/Tools.svg">src/icons/other/fucs/Tools.svg</file>
+        <file alias="icons/other/settings/ADDITIONALLY ICON.svg">src/icons/other/settings/ADDITIONALLY ICON.svg</file>
+        <file alias="icons/other/settings/BIOS ICON.svg">src/icons/other/settings/BIOS ICON.svg</file>
+        <file alias="icons/other/settings/DISPLAY ICON.svg">src/icons/other/settings/DISPLAY ICON.svg</file>
+        <file alias="icons/other/settings/FOLDER ICON.svg">src/icons/other/settings/FOLDER ICON.svg</file>
+        <file alias="icons/other/settings/NETWORK ICON.svg">src/icons/other/settings/NETWORK ICON.svg</file>
+        <file alias="icons/other/settings/PROC ICON.svg">src/icons/other/settings/PROC ICON.svg</file>
+        <file alias="icons/other/settings/SOUND ICON.svg">src/icons/other/settings/SOUND ICON.svg</file>
+        <file alias="icons/other/settings/STORAGE ICON.svg">src/icons/other/settings/STORAGE ICON.svg</file>
+        <file alias="icons/other/settings/USB ICON.svg">src/icons/other/settings/USB ICON.svg</file>
+    </qresource>
+</RCC>

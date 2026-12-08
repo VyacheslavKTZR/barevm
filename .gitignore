@@ -1,0 +1,33 @@
+# Build trees and packaging output
+build/
+build-*/
+dist/
+*.zip
+
+# Local toolchains, downloads and logs
+.toolchain/
+aqtinstall.log
+*.log
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.user
+*.user.*
+
+# CMake and compiler leftovers
+.cache/
+compile_commands.json
+CMakeUserPresets.json
+*.o
+*.obj
+*.a
+*.lib
+moc_*
+ui_*
+qrc_*
+
+# OS clutter
+.DS_Store
+Thumbs.db
+desktop.ini
