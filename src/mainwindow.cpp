@@ -661,6 +661,14 @@ void MainWindow::refreshSnapshots()
         updateSnapButtons();
     }
 
+    // A machine whose disk is still being created has no snapshots, and
+    // qemu-img would only answer "Could not open" — skip it instead.
+    if (!QFileInfo::exists(c->diskPath)) {
+        m_snapList->clear();
+        updateSnapButtons();
+        return;
+    }
+
     // We look up qemu-img once: findExecutable scans PATH, and under WSL
     // it contains dozens of entries via /mnt/c (drvfs is slow).
     static QString qemuImgPath;

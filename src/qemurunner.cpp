@@ -864,6 +864,10 @@ void QemuRunner::start(bool headless)
     m_startupError.clear();
     m_vncPort = 0;   // pick a fresh VNC port for this run
     m_qmpPort = 0;   // and a fresh QMP port (Windows)
+    // Reserve the port now: when the disk still has to be created, QEMU is
+    // launched later from the qemu-img handler, but the screen window attaches
+    // earlier and would otherwise connect to port 0.
+    effectiveVncPort();
     bool diskPending = false;
     if (!ensureDisk(&diskPending)) {
         log(m_lastError);
@@ -968,6 +972,27 @@ void QemuRunner::onProcessFinished(int exitCode, QProcess::ExitStatus status)
     log(status == QProcess::CrashExit
             ? tr("QEMU terminated by signal (code %1).").arg(exitCode)
             : tr("QEMU exited (code %1).").arg(exitCode));
+
+#ifdef Q_OS_WIN
+    // The Windows loader reports a missing or failing DLL as an NTSTATUS crash
+    // code before main() runs, so QEMU writes nothing to stderr and the number
+    // on its own says nothing to the user.
+    const quint32 ntStatus = quint32(exitCode);
+    if (ntStatus == 0xC0000135u || ntStatus == 0xC0000142u) {
+        const QString hint =
+            ntStatus == 0xC0000135u
+                ? tr("QEMU could not load a required DLL (0xC0000135). The QEMU "
+                     "installation is incomplete, or a DLL it needs is blocked; "
+                     "run \"qemu-system-x86_64 --version\" in a console to see "
+                     "which file is missing, then reinstall QEMU.")
+                : tr("A DLL used by QEMU failed to initialize (0xC0000142). "
+                     "This is usually an incomplete QEMU installation.");
+        log(hint);
+        if (!m_startupError.isEmpty())
+            m_startupError += QLatin1Char('\n');
+        m_startupError += hint;
+    }
+#endif
 
     if (savedOk) {
         setState(VmState::Saved);
