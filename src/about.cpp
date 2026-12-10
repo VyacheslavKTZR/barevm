@@ -9,7 +9,7 @@ void aboutBareVM(QWidget *parent)
     const QString version = QCoreApplication::applicationVersion();
 
     QMessageBox mb(parent);
-    mb.setWindowTitle(QObject::tr("About BareVM"));
+    mb.setWindowTitle(QObject::tr("About Pronin VM BareVM"));
     mb.setIconPixmap(QIcon(QStringLiteral(":/logo.svg")).pixmap(72, 72));
     mb.setTextFormat(Qt::RichText);
     mb.setText(QStringLiteral(

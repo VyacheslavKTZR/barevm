@@ -334,6 +334,9 @@ QIcon vmState(VmState s)
 
 QIcon osIcon(const QString &keyOrId, int size)
 {
+    // The icon is cached by id only, so it must be size-independent: every
+    // fallback renders the standard sizes rather than the one requested here.
+    Q_UNUSED(size);
     return cachedIcon(QStringLiteral("os:") + keyOrId, [&]() -> QIcon {
         // 1. Icon from the user's set: src/icons/<id>.svg
         const QString res =
@@ -356,7 +359,8 @@ QIcon osIcon(const QString &keyOrId, int size)
         else if (keyOrId == QLatin1String("windows"))
             svg = kOsWindows;
         QIcon ic;
-        ic.addPixmap(renderSvg(QString::fromUtf8(svg), size));
+        for (int s : {16, 24, 32, 48})
+            ic.addPixmap(renderSvg(QString::fromUtf8(svg), s));
         return ic;
     });
 }

@@ -49,7 +49,7 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
     setWindowIcon(Icons::logo());
-    setWindowTitle(tr("BareVM Manager"));
+    setWindowTitle(tr("Pronin VM BareVM"));
     resize(1060, 760);
 
     m_catalog = new VmCatalog(this);
@@ -124,7 +124,7 @@ void MainWindow::checkQemuPresence(bool notify)
             appendLog(tr("QEMU found: %1").arg(qemu));
             QMessageBox::information(
                 this, tr("QEMU"),
-                tr("QEMU was found:\n%1\n\nBareVM can run virtual machines.").arg(qemu));
+                tr("QEMU was found:\n%1\n\nPronin VM BareVM can run virtual machines.").arg(qemu));
         }
         return;
     }
@@ -147,23 +147,36 @@ void MainWindow::checkQemuPresence(bool notify)
            "or the equivalent for your distribution.");
 #endif
 
-    appendLog(tr("QEMU is not installed — BareVM cannot run machines without it."));
+    appendLog(tr("QEMU is not installed — Pronin VM BareVM cannot run machines without it."));
     QMessageBox::warning(
         this, tr("QEMU is required"),
-        tr("BareVM is only a graphical front end for QEMU: QEMU performs the "
-           "actual emulation, so no machine can start without it.\n\n"
+        tr("Pronin VM BareVM is only a graphical front end for QEMU: QEMU "
+           "performs the actual emulation, so no machine can start without it.\n\n"
            "qemu-system-x86_64 was not found in PATH.\n\n%1\n\n"
            "After installing, press \"Check again\" in the status bar.")
             .arg(installHint));
 }
 
-MainWindow::~MainWindow() = default;
+MainWindow::~MainWindow()
+{
+    // A snapshot query (qemu-img snapshot -l) may still be running when the
+    // window is destroyed; QProcess would otherwise warn and wait for it.
+    if (m_snapProc) {
+        m_snapProc->disconnect(this);
+        m_snapProc->kill();
+        m_snapProc->waitForFinished(500);
+    }
+    for (QemuRunner *r : std::as_const(m_runners))
+        r->forceKill();
+}
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    // Close the machine windows without the per-window "still running?" prompt
+    // (the dialog would otherwise block quitting once per running machine).
     for (QPointer<VmWindow> &w : m_vmWindows) {
         if (w)
-            w->close();
+            w->prepareShutdown();
     }
     for (QemuRunner *r : std::as_const(m_runners))
         r->forceKill();
@@ -207,7 +220,7 @@ void MainWindow::buildMenusAndToolbar()
     m_actDelete->setShortcut(QKeySequence::Delete);
     connect(m_actDelete, &QAction::triggered, this, &MainWindow::deleteVm);
 
-    m_actLog = new QAction(tr("BareVM Log..."), this);
+    m_actLog = new QAction(tr("Pronin VM BareVM Log..."), this);
     connect(m_actLog, &QAction::triggered, this, &MainWindow::showLogDialog);
 
     m_actShowCmd = new QAction(tr("Show QEMU Command..."), this);
@@ -390,8 +403,8 @@ void MainWindow::buildStatusBar()
     m_qemuWarning->setTextFormat(Qt::PlainText);
     m_qemuWarning->setText(tr("QEMU not found — required to run machines"));
     m_qemuWarning->setToolTip(
-        tr("BareVM is a front end for QEMU. Install QEMU and make sure "
-           "qemu-system-x86_64 is in PATH."));
+        tr("Pronin VM BareVM is a front end for QEMU. Install QEMU and make "
+           "sure qemu-system-x86_64 is in PATH."));
     m_qemuWarning->setStyleSheet(
         QStringLiteral("color:#b35900; font-weight:600; padding:0 6px;"));
     m_qemuWarning->setVisible(false);
@@ -456,7 +469,7 @@ QemuRunner *MainWindow::runnerFor(const QString &id)
                        "was created, delete the snapshot in the \"Snapshots\" "
                        "panel or restore the settings.").arg(tag);
         }
-        text += tr("\n\nSee the log for details (Help -> BareVM Log).");
+        text += tr("\n\nSee the log for details (Help -> Pronin VM BareVM Log).");
         QMessageBox::warning(this, tr("Failed to start the machine"), text);
     });
     connect(r, &QemuRunner::configUpdated, this,
@@ -618,6 +631,15 @@ QStringList contextDiff(const QString &saved, const QString &current)
     return out;
 }
 
+// Filesystem-safe name for the per-machine screenshot folder.
+QString captureDirName(const QString &vmName)
+{
+    QString name = vmName;
+    name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9А-Яа-яЁё_-]")),
+                 QStringLiteral("_"));
+    return name.isEmpty() ? QStringLiteral("vm") : name;
+}
+
 } // namespace
 
 bool MainWindow::confirmSnapshotLoad(VmConfig *cfg, const QString &tag)
@@ -693,6 +715,9 @@ void MainWindow::refreshSnapshots()
     if (m_snapProc) {
         m_snapProc->disconnect(this);
         m_snapProc->kill();
+        // Reap it before the deferred delete, otherwise the QProcess is
+        // destroyed while still "running" and Qt prints a warning.
+        m_snapProc->waitForFinished(500);
         m_snapProc->deleteLater();
         m_snapProc = nullptr;
     }
@@ -893,7 +918,11 @@ void MainWindow::appendLog(const QString &line)
         if (!m_logFile.open(QIODevice::Append | QIODevice::Text))
             return;
     }
-    m_logFile.write(text.toUtf8() + '\n');
+    if (m_logFile.write(text.toUtf8() + '\n') < 0) {
+        // The file vanished or the disk filled up: close it so the next line
+        // tries to open it again instead of failing silently forever.
+        m_logFile.close();
+    }
 }
 
 void MainWindow::onScreenshot(const QString &vmId, const QString &path)
@@ -905,10 +934,8 @@ void MainWindow::onScreenshot(const QString &vmId, const QString &path)
     VmConfig *c = m_catalog->find(vmId);
     QemuRunner *r = m_runners.value(vmId, nullptr);
     if (c && r && r->config().videoCapture && r->state() == VmState::Running) {
-        QString dirName = c->name;
-        dirName.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9А-Яа-яЁё_-]")),
-                        QStringLiteral("_"));
-        const QString dir = m_catalog->capturesDir() + QLatin1Char('/') + dirName;
+        const QString dir =
+            m_catalog->capturesDir() + QLatin1Char('/') + captureDirName(c->name);
         QDir().mkpath(dir);
         img.save(dir + QLatin1Char('/')
                      + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))
@@ -989,6 +1016,10 @@ void MainWindow::configureVm()
     m_catalog->update(updated);
     if (QemuRunner *r = m_runners.value(updated.id, nullptr))
         r->updateConfig(updated);
+    // Keep an open machine window in sync so it does not later overwrite the
+    // catalog with its stale copy (e.g. from refreshDiskInfo).
+    if (QPointer<VmWindow> w = m_vmWindows.value(updated.id))
+        w->setConfig(updated);
     refreshAll();
     appendLog(tr("Settings of machine \"%1\" saved.").arg(updated.name));
 }
@@ -1024,6 +1055,12 @@ void MainWindow::deleteVm()
     }
     if (!disk.isEmpty() && QFileInfo::exists(disk))
         QFile::remove(disk);
+
+    // Remove the auxiliary per-machine files as well, so nothing is orphaned.
+    QFile::remove(QemuRunner::efiVarsPath(id));
+    QFile::remove(QemuRunner::serialLogPath(id));
+    QDir(m_catalog->capturesDir() + QLatin1Char('/') + captureDirName(name))
+        .removeRecursively();
 
     m_catalog->remove(id);
     appendLog(tr("Machine \"%1\" deleted.").arg(name));
@@ -1147,7 +1184,7 @@ void MainWindow::saveVm()
 void MainWindow::showLogDialog()
 {
     QDialog dlg(this);
-    dlg.setWindowTitle(tr("BareVM Log"));
+    dlg.setWindowTitle(tr("Pronin VM BareVM Log"));
     dlg.resize(780, 480);
 
     auto *ed = new QPlainTextEdit(&dlg);

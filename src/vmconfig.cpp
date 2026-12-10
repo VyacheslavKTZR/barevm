@@ -83,22 +83,28 @@ VmConfig VmConfig::fromJson(const QJsonObject &o)
     c.osKey = o.value(QStringLiteral("osKey")).toString(c.osKey);
     c.osLabel = o.value(QStringLiteral("osLabel")).toString(c.osLabel);
     c.osIcon = o.value(QStringLiteral("osIcon")).toString();
-    c.memoryMb = o.value(QStringLiteral("memoryMb")).toInt(c.memoryMb);
-    c.cpus = o.value(QStringLiteral("cpus")).toInt(c.cpus);
-    c.bootOrder = o.value(QStringLiteral("bootOrder")).toString(c.bootOrder);
+    // Values come from a hand-editable JSON file, so clamp them to what the
+    // rest of the code (and QEMU) expects.
+    c.memoryMb = qBound(128, o.value(QStringLiteral("memoryMb")).toInt(c.memoryMb),
+                        1048576);
+    c.cpus = qBound(1, o.value(QStringLiteral("cpus")).toInt(c.cpus), 64);
+    // Normalize on read: legacy values (disk/cdrom/floppy) are converted to
+    // QEMU's letters here, so the rest of the code always sees c/d/a/n.
+    c.bootOrder = normalizeBootOrder(
+        o.value(QStringLiteral("bootOrder")).toString(c.bootOrder));
     c.machine = o.value(QStringLiteral("machine")).toString();
     c.machineDir = o.value(QStringLiteral("machineDir")).toString();
     c.useKvm = o.value(QStringLiteral("useKvm")).toBool(true);
     c.pointing = o.value(QStringLiteral("pointing")).toString(c.pointing);
     c.diskPath = o.value(QStringLiteral("diskPath")).toString();
-    c.diskGb = o.value(QStringLiteral("diskGb")).toInt(c.diskGb);
+    c.diskGb = qBound(1, o.value(QStringLiteral("diskGb")).toInt(c.diskGb), 4096);
     c.diskIf = o.value(QStringLiteral("diskIf")).toString(c.diskIf);
     c.isoPath = o.value(QStringLiteral("isoPath")).toString();
     c.floppyPath = o.value(QStringLiteral("floppyPath")).toString();
     c.vga = o.value(QStringLiteral("vga")).toString(c.vga);
-    c.vramMb = o.value(QStringLiteral("vramMb")).toInt(c.vramMb);
+    c.vramMb = qBound(16, o.value(QStringLiteral("vramMb")).toInt(c.vramMb), 4096);
     c.remoteDisplay = o.value(QStringLiteral("remoteDisplay")).toBool(c.remoteDisplay);
-    c.vncPort = o.value(QStringLiteral("vncPort")).toInt(c.vncPort);
+    c.vncPort = qBound(5900, o.value(QStringLiteral("vncPort")).toInt(c.vncPort), 65535);
     c.videoCapture = o.value(QStringLiteral("videoCapture")).toBool(c.videoCapture);
     c.audioDriver = o.value(QStringLiteral("audioDriver")).toString(c.audioDriver);
     c.audioController = o.value(QStringLiteral("audioController")).toString(c.audioController);
@@ -110,7 +116,7 @@ VmConfig VmConfig::fromJson(const QJsonObject &o)
         c.sharedFolders.append(v.toString());
     c.description = o.value(QStringLiteral("description")).toString();
     c.hasSavedState = o.value(QStringLiteral("hasSavedState")).toBool(false);
-    c.snapshotSeq = o.value(QStringLiteral("snapshotSeq")).toInt(0);
+    c.snapshotSeq = qMax(0, o.value(QStringLiteral("snapshotSeq")).toInt(0));
     c.createdAt = o.value(QStringLiteral("createdAt")).toString();
     c.cpuModel = o.value(QStringLiteral("cpuModel")).toString(c.cpuModel);
     c.uefi = o.value(QStringLiteral("uefi")).toBool(false);
@@ -129,7 +135,7 @@ VmConfig VmConfig::fromJson(const QJsonObject &o)
     const QJsonArray uf = o.value(QStringLiteral("usbFilters")).toArray();
     for (const QJsonValue &v : uf)
         c.usbFilters.append(v.toString());
-    c.heads = o.value(QStringLiteral("heads")).toInt(1);
+    c.heads = qBound(1, o.value(QStringLiteral("heads")).toInt(1), 4);
     c.screenW = o.value(QStringLiteral("screenW")).toInt(0);
     c.screenH = o.value(QStringLiteral("screenH")).toInt(0);
     c.gl3d = o.value(QStringLiteral("gl3d")).toBool(false);

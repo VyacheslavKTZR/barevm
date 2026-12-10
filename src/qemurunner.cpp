@@ -1,5 +1,6 @@
 #include "qemurunner.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -140,16 +141,6 @@ bool qmpUnconnected(const QmpSocket &s)
 #endif
 }
 
-// Per-machine NVRAM file: a copy of OVMF_VARS next to BareVM's data
-QString efiVarsPath(const QString &vmId)
-{
-    const QString dir =
-        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-        + QStringLiteral("/efi");
-    QDir().mkpath(dir);
-    return dir + QLatin1Char('/') + vmId + QStringLiteral("_VARS.fd");
-}
-
 } // namespace
 
 QemuRunner::QemuRunner(const VmConfig &cfg, QObject *parent)
@@ -212,10 +203,17 @@ quint16 QemuRunner::qmpTcpPort()
 
 QString QemuRunner::hardwareAccelName()
 {
-    // Probed once and cached: state timers (every 400 ms) and the details
+    // Cached with a short TTL: state timers (every 400 ms) and the details
     // pane call this, and an open/ioctl/close per call is extra syscalls in
-    // the GUI thread.
-    static const QString name = [] () -> QString {
+    // the GUI thread. The TTL lets a module loaded or a permission fixed after
+    // startup be picked up without restarting the application.
+    static QString cached;
+    static qint64 checkedAt = 0;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (checkedAt != 0 && now - checkedAt < 5000)
+        return cached;
+    checkedAt = now;
+    cached = [] () -> QString {
 #if defined(Q_OS_LINUX)
         // Not only the /dev/kvm permissions matter: the KVM_GET_API_VERSION
         // ioctl fails if the module is not loaded or nested virtualization
@@ -245,7 +243,7 @@ QString QemuRunner::hardwareAccelName()
         return QString();
 #endif
     }();
-    return name;
+    return cached;
 }
 
 bool QemuRunner::hardwareAccelAvailable()
@@ -259,6 +257,16 @@ QString QemuRunner::serialLogPath(const QString &vmId)
                         + QStringLiteral("/serial");
     QDir().mkpath(dir);
     return dir + QLatin1Char('/') + vmId + QStringLiteral(".log");
+}
+
+// Per-machine NVRAM file: a copy of OVMF_VARS next to BareVM's data.
+QString QemuRunner::efiVarsPath(const QString &vmId)
+{
+    const QString dir =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+        + QStringLiteral("/efi");
+    QDir().mkpath(dir);
+    return dir + QLatin1Char('/') + vmId + QStringLiteral("_VARS.fd");
 }
 
 int QemuRunner::effectiveVncPort()
@@ -277,12 +285,44 @@ int QemuRunner::effectiveVncPort()
     return m_vncPort;
 }
 
+QString QemuRunner::effectiveVga(const VmConfig &c)
+{
+    QString vga = c.vga;
+    if (vga.isEmpty() || vga == QLatin1String("auto"))
+        vga = isLegacyGuest(c) ? QStringLiteral("std") : QStringLiteral("virtio");
+    return vga;
+}
+
+bool QemuRunner::deviceSupported(const QString &device)
+{
+    // "qemu-system-x86_64 -device help" lists the device models the installed
+    // build knows. Queried once and cached — used to avoid launching with a
+    // device this QEMU does not have (e.g. virtio-vga-gl on older builds),
+    // which would otherwise abort the whole VM start.
+    static const QString help = [] {
+        const QString bin =
+            QStandardPaths::findExecutable(QLatin1String(kQemuBinary));
+        if (bin.isEmpty())
+            return QString();
+        QProcess p;
+        p.start(bin, {QStringLiteral("-device"), QStringLiteral("help")});
+        if (!p.waitForFinished(5000))
+            return QString();
+        return QString::fromLocal8Bit(p.readAllStandardOutput())
+               + QString::fromLocal8Bit(p.readAllStandardError());
+    }();
+    return help.contains(device);
+}
+
 bool QemuRunner::opensOwnWindow(bool headless) const
 {
     if (headless || m_cfg.displayMode == QLatin1String("qemu"))
         return false;
-    // 3D is shown only in QEMU's window (a GL surface does not travel over VNC)
-    return !(m_cfg.gl3d && m_cfg.vga == QLatin1String("virtio"));
+    // 3D is shown only in QEMU's window (a GL surface does not travel over VNC),
+    // and only when the build actually provides virtio-vga-gl.
+    const bool gl = m_cfg.gl3d && effectiveVga(m_cfg) == QLatin1String("virtio")
+                    && deviceSupported(QStringLiteral("virtio-vga-gl"));
+    return !gl;
 }
 
 // Legacy guests cannot use modern device models: no AHCI/SATA, no virtio,
@@ -451,6 +491,14 @@ QStringList QemuRunner::buildArgs(bool headless)
     // CPU model: resolved per specific OS, or host under hardware
     // acceleration / max under TCG.
     QString cpu = resolveCpuModel(c, hwAccel);
+    // "host" is only valid under hardware acceleration (KVM/WHPX/HVF); under
+    // TCG QEMU aborts. This happens when the user picked "host" explicitly in
+    // the settings while acceleration is unavailable.
+    if (!hwAccel && cpu == QLatin1String("host")) {
+        log(tr("The \"host\" CPU model requires hardware virtualization, which is "
+               "unavailable — using \"max\" instead."));
+        cpu = QStringLiteral("max");
+    }
     // Hyper-V enlightenments for Windows guests under KVM. The QEMU docs
     // recommend enabling all of them except the debug/development ones
     // (hv-passthrough, hv-syndbg, hv-enforce-cpuid) and those that need
@@ -571,11 +619,18 @@ QStringList QemuRunner::buildArgs(bool headless)
     // Video: VirtIO/QXL support several monitors, VirtIO also does 3D (OpenGL).
     // Auto picks a plain std VGA for legacy guests — Win9x/DOS have no
     // virtio-gpu driver and would fall back to an unaccelerated frame anyway.
-    QString vga = c.vga;
-    if (vga.isEmpty() || vga == QLatin1String("auto"))
-        vga = isLegacyGuest(c) ? QStringLiteral("std") : QStringLiteral("virtio");
-    const bool gl = c.gl3d && !headless && vga == QLatin1String("virtio");
-    if (c.gl3d && !gl) {
+    const QString vga = effectiveVga(c);
+    bool gl = c.gl3d && !headless && vga == QLatin1String("virtio");
+    bool glUnsupported = false;
+    if (gl && !deviceSupported(QStringLiteral("virtio-vga-gl"))) {
+        // The build has no virtio-vga-gl (older QEMU / no virgl): fall back to
+        // plain virtio-vga instead of aborting the whole VM start.
+        gl = false;
+        glUnsupported = true;
+        log(tr("This QEMU build does not provide the virtio-vga-gl device — "
+               "3D acceleration is unavailable, using plain VirtIO VGA."));
+    }
+    if (c.gl3d && !gl && !glUnsupported) {
         log(headless ? tr("3D acceleration is unavailable in headless mode — plain mode is used.")
                      : tr("3D acceleration is only supported with the VirtIO VGA controller."));
     }
@@ -602,17 +657,61 @@ QStringList QemuRunner::buildArgs(bool headless)
         if (c.heads > 1)
             log(tr("Multiple monitors are supported for VirtIO and QXL."));
     }
+
+    // Video memory. The "Video memory" setting maps onto the vgamem_mb device
+    // property, which only some controllers expose (QEMU's default is 16 MB).
+    // The std/cirrus/vmware device is created by -vga, so the property is set
+    // with -global; the value is clamped to what each model accepts. VirtIO VGA
+    // manages its memory itself and has no such property.
+    {
+        QString driver;
+        int cap = 0;
+        if (vga == QLatin1String("std")) {
+            driver = QStringLiteral("VGA");
+            cap = 256;
+        } else if (vga == QLatin1String("cirrus")) {
+            driver = QStringLiteral("cirrus-vga");
+            cap = 16;   // Cirrus has a hard 16 MB limit
+        } else if (vga == QLatin1String("vmware")) {
+            driver = QStringLiteral("vmware-svga");
+            cap = 256;
+        } else if (vga == QLatin1String("qxl")) {
+            driver = QStringLiteral("qxl-vga");
+            cap = 512;
+        }
+        if (!driver.isEmpty()) {
+            const int vram = qBound(1, c.vramMb, cap);
+            if (vram != c.vramMb)
+                log(tr("Video memory is clamped to %1 MB for the %2 controller.")
+                        .arg(vram).arg(driver));
+            a << QStringLiteral("-global")
+              << QStringLiteral("%1.vgamem_mb=%2").arg(driver).arg(vram);
+        } else if (vga == QLatin1String("virtio") && c.vramMb != 128) {
+            log(tr("Video memory is managed automatically with VirtIO VGA — "
+                   "the \"Video memory\" setting is ignored."));
+        }
+    }
+
+    // Remote display: when requested, listen on every interface instead of the
+    // loopback, so the "Remote display server" setting actually allows remote
+    // connections. There is no VNC password, so the user is warned.
+    const QString vncBind =
+        c.remoteDisplay ? QStringLiteral("0.0.0.0") : QStringLiteral("127.0.0.1");
     if (headless || ownWindow) {
         a << QStringLiteral("-display") << QStringLiteral("none");
         a << QStringLiteral("-vnc")
-          << QStringLiteral("127.0.0.1:%1").arg(effectiveVncPort() - 5900);
+          << QStringLiteral("%1:%2").arg(vncBind).arg(effectiveVncPort() - 5900);
     } else {
         a << QStringLiteral("-display") << (gl ? QStringLiteral("gtk,gl=on")
                                                : QStringLiteral("gtk"));
         if (c.remoteDisplay)
             a << QStringLiteral("-vnc")
-              << QStringLiteral("127.0.0.1:%1").arg(effectiveVncPort() - 5900);
+              << QStringLiteral("%1:%2").arg(vncBind).arg(effectiveVncPort() - 5900);
     }
+    if (c.remoteDisplay)
+        log(tr("VNC server on all interfaces, port %1, without a password — anyone "
+               "who can reach this host can view the machine.")
+                .arg(effectiveVncPort()));
 
     // Audio. The controller is resolved above (it is needed earlier for the
     // -machine line); here we just emit the matching sound card, or nothing
@@ -884,6 +983,7 @@ void QemuRunner::start(bool headless)
     m_negotiated = false;
     m_greetingSeen = false;
     m_qmpRetries = 0;
+    m_portRetries = 0;
     m_pendingCmds.clear();
     m_qmpBuf.clear();
     removeStaleSocket();
@@ -993,6 +1093,34 @@ void QemuRunner::onProcessFinished(int exitCode, QProcess::ExitStatus status)
         m_startupError += hint;
     }
 #endif
+
+    // A port conflict during startup (someone grabbed the VNC or QMP port
+    // between our availability probe and QEMU's bind). Pick a fresh port and
+    // retry a few times; the VM window is told so it reconnects to the new one.
+    const auto isPortConflict = [](const QString &err) {
+        static const char *const kNeedles[] = {
+            "address already in use", "available port", "failed to bind",
+            "bind socket",
+        };
+        for (const char *n : kNeedles)
+            if (err.contains(QLatin1String(n), Qt::CaseInsensitive))
+                return true;
+        return false;
+    };
+    if (!savedOk && m_state == VmState::Starting && exitCode != 0
+        && m_portRetries < 5 && isPortConflict(m_startupError)) {
+        ++m_portRetries;
+        log(tr("A required port is already in use — retrying on a new one (%1/5).")
+                .arg(m_portRetries));
+        m_vncPort = 0;
+        m_qmpPort = 0;
+        m_startupError.clear();
+        m_lastError.clear();
+        const int newPort = effectiveVncPort();
+        emit vncPortChanged(newPort);
+        QTimer::singleShot(0, this, [this]() { launchQemu(); });
+        return;
+    }
 
     if (savedOk) {
         setState(VmState::Saved);
@@ -1370,6 +1498,24 @@ void QemuRunner::onQmpDisconnected()
         && m_proc.state() == QProcess::Running) {
         log(tr("QMP connection lost, retrying..."));
         m_negotiated = false;
+        m_qmpBuf.clear();
+        // The replies to whatever was still in flight are gone for good. Drop
+        // the queue so it is not replayed (and executed a second time) after the
+        // reconnect; roll back a pending "save state" as the failure path does.
+        if (!m_pendingCmds.isEmpty()) {
+            m_pendingCmds.clear();
+            m_screenshotPending = false;
+            if (m_savePending) {
+                m_savePending = false;
+                m_quitAfterSave = false;
+                m_expectStop = false;
+                m_snapshotToDelete.clear();
+                m_cfg.snapshotSeq = qMax(0, m_cfg.snapshotSeq - 1);
+                m_cfg.hasSavedState = (m_cfg.snapshotSeq > 0);
+                emit configUpdated(m_cfg);
+                log(tr("Failed to save the machine state."));
+            }
+        }
         m_qmpRetryTimer.start(500);
     }
 }

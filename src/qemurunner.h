@@ -55,6 +55,9 @@ public:
     // Settings that affect saved-state compatibility
     static QString makeContext(const VmConfig &c);
     static QString serialLogPath(const QString &vmId);
+    static QString efiVarsPath(const QString &vmId);   // per-machine UEFI NVRAM file
+    static QString effectiveVga(const VmConfig &c);      // resolves "auto"
+    static bool deviceSupported(const QString &device);  // QEMU -device help lookup
 
 public slots:
     void start(bool headless);
@@ -76,6 +79,7 @@ signals:
     void screenshotReady(const QString &filePath);
     void configUpdated(VmConfig cfg);   // saved states etc. changed
     void startupFailed(const QString &reason);  // QEMU died during startup
+    void vncPortChanged(int port);   // a port conflict forced a retry on a new port
 
 private slots:
     void onProcessStarted();
@@ -124,6 +128,7 @@ private:
     bool m_screenshotPending = false;
     bool m_savePending = false;
     int m_qmpRetries = 0;
+    int m_portRetries = 0;    // VNC/QMP bind conflicts retried at startup
     QString m_lastError;
     QString m_startupError;   // stderr accumulated before full startup
     int m_vncPort = 0;        // actual VNC port of the current run

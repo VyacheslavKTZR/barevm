@@ -13,6 +13,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QKeySequence>
 #include <QLabel>
@@ -22,6 +23,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QShowEvent>
+#include <QSignalBlocker>
 #include <QStatusBar>
 #include <QTimer>
 #include <QToolBar>
@@ -61,6 +63,16 @@ const struct {
     {"1920×1080", "1920x1080"},
 };
 
+// Quote a string for the QEMU human monitor (HMP), which splits its input on
+// whitespace: a path with spaces or quotes must be wrapped and escaped.
+QString hmpQuote(const QString &s)
+{
+    QString out = s;
+    out.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+    out.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    return QLatin1Char('"') + out + QLatin1Char('"');
+}
+
 } // namespace
 
 VmWindow::VmWindow(QemuRunner *runner, const VmConfig &cfg, QWidget *parent)
@@ -70,7 +82,7 @@ VmWindow::VmWindow(QemuRunner *runner, const VmConfig &cfg, QWidget *parent)
 {
     setAttribute(Qt::WA_DeleteOnClose);
     setWindowIcon(Icons::logo());
-    setWindowTitle(tr("%1 — BareVM").arg(m_cfg.name));
+    setWindowTitle(tr("%1 — Pronin VM BareVM").arg(m_cfg.name));
     resize(960, 640);
 
     m_view = new VncView(this);
@@ -90,6 +102,14 @@ VmWindow::VmWindow(QemuRunner *runner, const VmConfig &cfg, QWidget *parent)
     connect(m_view, &VncView::frameUpdated, this, [this]() { ++m_frames; });
     connect(m_view, &VncView::serverDisconnected, this, [this]() {
         m_fpsLabel->setText(tr("no connection"));
+    });
+    connect(m_view, &VncView::logMessage, this,
+            [this](const QString &line) { emit logMessage(line); });
+    // A startup port conflict makes the runner pick a different VNC port and
+    // restart QEMU; follow it with the viewer.
+    connect(m_runner, &QemuRunner::vncPortChanged, this, [this](int port) {
+        emit logMessage(tr("VNC port changed to %1 — reconnecting…").arg(port));
+        m_view->connectToServer(QStringLiteral("127.0.0.1"), quint16(port));
     });
 
     m_stateTimer = new QTimer(this);
@@ -121,6 +141,18 @@ VmWindow::VmWindow(QemuRunner *runner, const VmConfig &cfg, QWidget *parent)
 
 void VmWindow::attach()
 {
+#ifdef Q_OS_LINUX
+    // Wayland offers no way for a plain widget to grab input, so the mouse
+    // cannot be captured and a relative (PS/2) pointer will drift. BareVM
+    // normally forces XWayland (see main.cpp); this only triggers when the
+    // user overrode the backend or the xcb plugin is unavailable.
+    if (QGuiApplication::platformName().startsWith(QLatin1String("wayland"))) {
+        emit logMessage(tr("Running on Wayland: input capture is unavailable. "
+                           "Start Pronin VM BareVM under X11/XWayland "
+                           "(unset QT_QPA_PLATFORM) to grab the mouse and keyboard."));
+    }
+#endif
+
     const quint16 port = quint16(m_runner->vncPort());
     emit logMessage(tr("VM window \"%1\": connecting to the VNC screen (port %2)…")
                         .arg(m_cfg.name)
@@ -132,6 +164,28 @@ void VmWindow::attach()
     // but never started — the panel lagged behind.
     if (!m_diskTimer->isActive())
         m_diskTimer->start();
+}
+
+void VmWindow::setConfig(const VmConfig &cfg)
+{
+    m_cfg = cfg;
+    setWindowTitle(tr("%1 — Pronin VM BareVM").arg(m_cfg.name));
+    // Reflect the resolution field without re-emitting a change.
+    if (m_resCombo) {
+        const QString cur =
+            QStringLiteral("%1x%2").arg(m_cfg.screenW).arg(m_cfg.screenH);
+        int idx = m_cfg.screenW == 0 ? 0 : m_resCombo->findData(cur);
+        if (idx < 0)
+            idx = 0;
+        const QSignalBlocker block(m_resCombo);
+        m_resCombo->setCurrentIndex(idx);
+    }
+}
+
+void VmWindow::prepareShutdown()
+{
+    m_shuttingDown = true;
+    close();
 }
 
 void VmWindow::scheduleHealRepaints()
@@ -171,6 +225,20 @@ void VmWindow::changeEvent(QEvent *event)
 
 void VmWindow::closeEvent(QCloseEvent *event)
 {
+    // Application shutdown: do not prompt (MainWindow kills the machines).
+    if (m_shuttingDown) {
+        if (m_stateTimer)
+            m_stateTimer->stop();
+        if (m_diskTimer)
+            m_diskTimer->stop();
+        if (m_healTimer)
+            m_healTimer->stop();
+        if (m_view)
+            m_view->disconnectFromServer();
+        QMainWindow::closeEvent(event);
+        return;
+    }
+
     const VmState st = m_runner->state();
     if (st == VmState::Running || st == VmState::Paused) {
         // The dialog must receive input: the VNC widget's grabKeyboard()/grabMouse()
@@ -250,7 +318,7 @@ void VmWindow::buildMenus()
     connect(aCmd, &QAction::triggered, this,
             [this]() { emit requestCommand(m_cfg.id); });
 
-    QAction *aLog = mFile->addAction(tr("BareVM Log…"));
+    QAction *aLog = mFile->addAction(tr("Pronin VM BareVM Log…"));
     connect(aLog, &QAction::triggered, this, [this]() { emit requestLog(); });
 
     mFile->addSeparator();
@@ -449,7 +517,7 @@ void VmWindow::syncState()
 
     m_stateLabel->setPixmap(Icons::vmState(st).pixmap(16, 16));
     m_stateLabel->setText(QStringLiteral(" ") + vmStateName(st));
-    setWindowTitle(tr("%1 [%2] — BareVM").arg(m_cfg.name, vmStateName(st)));
+    setWindowTitle(tr("%1 [%2] — Pronin VM BareVM").arg(m_cfg.name, vmStateName(st)));
 
     m_fps = int(m_frames / 0.4 + 0.5);
     m_frames = 0;
@@ -596,7 +664,7 @@ void VmWindow::onEjectIso()
         return;
     }
     emit logMessage(tr("Ejecting optical disk %1…").arg(m_cdDevice));
-    m_runner->hmp(QStringLiteral("eject %1").arg(m_cdDevice));
+    m_runner->hmp(QStringLiteral("eject %1").arg(hmpQuote(m_cdDevice)));
     QTimer::singleShot(400, this, &VmWindow::refreshDiskInfo);
 }
 
@@ -613,6 +681,6 @@ void VmWindow::onInsertIso()
         return;
 
     emit logMessage(tr("Inserting image %1 into drive %2…").arg(path, m_cdDevice));
-    m_runner->hmp(QStringLiteral("change %1 %2").arg(m_cdDevice, path));
+    m_runner->hmp(QStringLiteral("change %1 %2").arg(hmpQuote(m_cdDevice), hmpQuote(path)));
     QTimer::singleShot(400, this, &VmWindow::refreshDiskInfo);
 }

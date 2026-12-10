@@ -1,8 +1,10 @@
 #include "vmcatalog.h"
+#include "qemurunner.h"
 
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
+#include <QSaveFile>
 #include <QStandardPaths>
 
 namespace {
@@ -95,7 +97,12 @@ void VmCatalog::load()
         return;
     const QJsonArray arr = doc.object().value(QStringLiteral("machines")).toArray();
     for (const QJsonValue &v : arr) {
-        const VmConfig c = VmConfig::fromJson(v.toObject());
+        VmConfig c = VmConfig::fromJson(v.toObject());
+        // Migrate configs written with the old "tablet" default: a legacy
+        // guest (DOS, TempleOS, old Windows) has no USB stack, so usb-tablet
+        // leaves it without a usable pointer — fall back to PS/2.
+        if (c.pointing == QLatin1String("tablet") && QemuRunner::isLegacyGuest(c))
+            c.pointing = QStringLiteral("auto");
         if (!c.id.isEmpty() && !c.name.isEmpty())
             m_vms.append(c);
     }
@@ -110,7 +117,12 @@ void VmCatalog::save() const
     root.insert(QStringLiteral("version"), 1);
     root.insert(QStringLiteral("machines"), arr);
 
-    QFile f(dataDir() + QLatin1Char('/') + kFileName);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    // QSaveFile writes to a temporary file and renames it into place on
+    // commit(), so a crash or full disk mid-write cannot truncate the existing
+    // configuration the way a plain open(Truncate) would.
+    QSaveFile f(dataDir() + QLatin1Char('/') + kFileName);
+    if (!f.open(QIODevice::WriteOnly))
+        return;
+    f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    f.commit();
 }

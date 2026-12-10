@@ -9,6 +9,31 @@
 #include <QStyleFactory>
 #include <QStyleHints>
 
+#ifdef Q_OS_LINUX
+// Is the xcb (X11/XWayland) platform plugin actually installed? Forcing it
+// when it is missing would make the application fail to start, so only switch
+// to it when it can be loaded.
+static bool hasXcbPlugin()
+{
+    const QString dir = QLibraryInfo::path(QLibraryInfo::PluginsPath)
+                        + QStringLiteral("/platforms");
+    if (QFile::exists(dir + QStringLiteral("/libqxcb.so")))
+        return true;
+    static const char *const kDirs[] = {
+        "/usr/lib/qt6/plugins/platforms",
+        "/usr/lib64/qt6/plugins/platforms",
+        "/usr/lib/x86_64-linux-gnu/qt6/plugins/platforms",
+        "/usr/lib/qt/plugins/platforms",
+        "/usr/local/lib/qt6/plugins/platforms",
+    };
+    for (const char *d : kDirs) {
+        if (QFile::exists(QLatin1String(d) + QStringLiteral("/libqxcb.so")))
+            return true;
+    }
+    return false;
+}
+#endif
+
 // The custom stylesheets assume light colors; the default Windows palette in
 // dark mode would otherwise produce a mix of white panels and dark widgets.
 static void applyLightTheme(QApplication &app)
@@ -46,14 +71,18 @@ static void applyLightTheme(QApplication &app)
 int main(int argc, char *argv[])
 {
 #ifdef Q_OS_LINUX
-    // On Wayland mouse/keyboard grabbing is not supported for plain Qt
-    // widgets, while on X11 (XWayland under WSLg) it works. Prefer xcb by
-    // default when it is installed and an X11 display is available.
-    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")
-        && !qEnvironmentVariableIsEmpty("DISPLAY")) {
-        const QString xcbPlugin = QLibraryInfo::path(QLibraryInfo::PluginsPath)
-                                  + QStringLiteral("/platforms/libqxcb.so");
-        if (QFile::exists(xcbPlugin))
+    // A plain Qt widget cannot grab the mouse or keyboard on Wayland, so a
+    // guest screen cannot be driven there. X11/XWayland does support grabbing,
+    // so prefer the xcb backend whenever an X11 display is available — even
+    // when the session exports QT_QPA_PLATFORM=wayland (common on KDE/GNOME).
+    // Set BAREVM_PLATFORM to force a different backend explicitly.
+    if (!qEnvironmentVariableIsEmpty("BAREVM_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", qgetenv("BAREVM_PLATFORM"));
+    } else {
+        const QByteArray current = qgetenv("QT_QPA_PLATFORM");
+        const bool maySwitch = current.isEmpty()
+                               || current.startsWith(QByteArrayLiteral("wayland"));
+        if (maySwitch && !qEnvironmentVariableIsEmpty("DISPLAY") && hasXcbPlugin())
             qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("xcb"));
     }
 #endif
@@ -61,8 +90,17 @@ int main(int argc, char *argv[])
     QApplication app(argc, argv);
     applyLightTheme(app);
 
+    // The internal application name stays "BareVM": it fixes the data
+    // directory (QStandardPaths) and the QSettings keys, and must not change
+    // between releases. The user-visible product name is set separately.
     QCoreApplication::setApplicationName(QStringLiteral("BareVM"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("26.12-rc1"));
+#ifdef BAREVM_VERSION_STRING
+    QCoreApplication::setApplicationVersion(
+        QStringLiteral(BAREVM_VERSION_STRING));
+#else
+    QCoreApplication::setApplicationVersion(QStringLiteral("26.12-rc2"));
+#endif
+    QGuiApplication::setApplicationDisplayName(QStringLiteral("Pronin VM BareVM"));
     app.setWindowIcon(QIcon(QStringLiteral(":/logo.svg")));
 
     MainWindow window;

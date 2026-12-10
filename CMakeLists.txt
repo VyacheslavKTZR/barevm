@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(BareVM VERSION 26.12.1 LANGUAGES C CXX)
+# CMake requires a purely numeric VERSION, so the human-readable release string
+# (which contains the "-rc" suffix) is kept separately and passed to the code.
+project(BareVM VERSION 26.12.0 LANGUAGES C CXX)
+
+set(BAREVM_VERSION_STRING "26.12-rc2")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -45,6 +49,32 @@ set(BAREVM_SOURCES
 qt_add_executable(BareVM ${BAREVM_SOURCES})
 
 target_link_libraries(BareVM PRIVATE Qt6::Widgets Qt6::Network Qt6::Svg)
+
+# Human-readable version reported by the application and the About dialog.
+target_compile_definitions(BareVM PRIVATE
+    BAREVM_VERSION_STRING="${BAREVM_VERSION_STRING}")
+
+# xcb is used (Linux/X11) to confine the pointer to the machine screen while the
+# input is grabbed. Optional: without it the app still builds and falls back to
+# pointer warping.
+if(UNIX AND NOT APPLE)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(XCB QUIET xcb)
+    endif()
+    if(XCB_FOUND)
+        target_include_directories(BareVM PRIVATE ${XCB_INCLUDE_DIRS})
+        target_compile_options(BareVM PRIVATE ${XCB_CFLAGS_OTHER})
+        target_link_libraries(BareVM PRIVATE ${XCB_LIBRARIES})
+        target_compile_definitions(BareVM PRIVATE BAREVM_HAVE_XCB=1)
+    else()
+        find_library(XCB_LIBRARY xcb)
+        if(XCB_LIBRARY)
+            target_link_libraries(BareVM PRIVATE ${XCB_LIBRARY})
+            target_compile_definitions(BareVM PRIVATE BAREVM_HAVE_XCB=1)
+        endif()
+    endif()
+endif()
 
 if(WIN32)
     # GUI application: no console window. qt_add_executable pulls in the Qt

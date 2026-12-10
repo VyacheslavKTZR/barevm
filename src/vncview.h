@@ -1,7 +1,9 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QEnterEvent>
 #include <QImage>
+#include <QPoint>
 #include <QSet>
 #include <QTcpSocket>
 #include <QTimer>
@@ -25,6 +27,7 @@ public:
     };
 
     explicit VncView(QWidget *parent = nullptr);
+    ~VncView() override;
 
     void connectToServer(const QString &host, quint16 port);
     void disconnectFromServer();
@@ -48,10 +51,14 @@ signals:
     void serverDisconnected();
     void frameUpdated();
     void inputGrabChanged(bool grabbed);
+    void logMessage(const QString &line);
 
 protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void enterEvent(QEnterEvent *event) override;
+    void leaveEvent(QEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -64,6 +71,7 @@ private:
     enum class Stage { Idle, Version, Security, SecurityResult, ClientInit, ServerInit, Active };
 
     void confirmInputGrab();
+    void enforceCapture();
     bool isReleaseKey(const QKeyEvent *event) const;
 
     void onSocketConnected();
@@ -78,8 +86,13 @@ private:
     void sendEncodings();
     void sendFbRequest(bool incremental);
     void sendPointer(int mask, int x, int y);
+    void sendPointerRel(int mask, int dx, int dy);
     void sendKey(bool down, quint32 keysym);
+    void updateCursorVisibility();
     QPoint toImage(const QPoint &widgetPos) const;
+    QPoint toImageClamped(const QPoint &widgetPos) const;
+    QPoint inputPosition(const QPoint &widgetPos) const;
+    QPoint currentImagePos(const QPoint &widgetPos) const;
     QRect targetRect() const;
     static quint32 keysymFor(const QKeyEvent *event);
 
@@ -98,4 +111,22 @@ private:
     quint16 m_port = 0;
     QSet<quint32> m_pressedKeys;
     bool m_inputGrab = false;
+    // Guest pointer type, learned from QEMU's PointerTypeChange pseudo-encoding:
+    // absolute (usb-tablet) vs relative (PS/2). QEMU defaults to absolute.
+    bool m_pointerAbsolute = true;
+    bool m_hasLastPos = false;
+    QPoint m_lastLocalPos;
+    // While grabbed: recentring-warp mode (pointer kept at the centre so it
+    // cannot leave the screen), and the accumulated virtual position in widget
+    // coordinates used in that mode.
+    bool m_captureWarp = false;
+    QPoint m_virtPos;
+    QTimer m_captureTimer;   // keeps the pointer inside the screen while grabbed
+    // Guest hardware cursor (AlphaCursor/RichCursor pseudo-encoding) — drawn by
+    // us instead of the host cursor, e.g. for a modern OS with usb-tablet.
+    QImage m_cursor;
+    QPoint m_cursorHot;
+    bool m_cursorValid = false;
+    bool m_pointerInside = false;
+    QPoint m_localPointer;
 };

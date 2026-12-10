@@ -1,8 +1,11 @@
 #include "vncview.h"
 
 #include <QCheckBox>
+#include <QCoreApplication>
+#include <QCursor>
 #include <QElapsedTimer>
 #include <QFocusEvent>
+#include <QGuiApplication>
 #include <QKeyEvent>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -11,14 +14,90 @@
 #include <QTimer>
 #include <QWheelEvent>
 
+#include <cstdlib>
 #include <cstring>
 
+#if defined(Q_OS_LINUX) && defined(BAREVM_HAVE_XCB)
+#include <QtGui/qguiapplication_platform.h>
+#include <xcb/xcb.h>
+#endif
+
 namespace {
+
+#if defined(Q_OS_LINUX) && defined(BAREVM_HAVE_XCB)
+// Confines the pointer to an X11/XWayland window using an X11 pointer grab with
+// confine_to. On real X11 this is native; under XWayland the compositor
+// translates it (Mutter/KWin/wlroots and friends), so it works across DEs.
+struct XcbPointerConfiner {
+    xcb_connection_t *conn = nullptr;
+    bool grabbed = false;
+
+    bool available()
+    {
+        if (conn)
+            return true;
+        if (QGuiApplication::platformName() != QLatin1String("xcb"))
+            return false;
+        auto *x11 = qApp->nativeInterface<QNativeInterface::QX11Application>();
+        conn = x11 ? x11->connection() : nullptr;
+        return conn != nullptr;
+    }
+
+    bool grab(quintptr window)
+    {
+        if (!available() || window == 0)
+            return false;
+        const quint32 mask = XCB_EVENT_MASK_POINTER_MOTION
+                             | XCB_EVENT_MASK_BUTTON_PRESS
+                             | XCB_EVENT_MASK_BUTTON_RELEASE;
+        xcb_grab_pointer_cookie_t cookie = xcb_grab_pointer(
+            conn, 1, xcb_window_t(window), mask, XCB_GRAB_MODE_ASYNC,
+            XCB_GRAB_MODE_ASYNC, xcb_window_t(window) /* confine_to */,
+            XCB_NONE, XCB_CURRENT_TIME);
+        xcb_grab_pointer_reply_t *reply =
+            xcb_grab_pointer_reply(conn, cookie, nullptr);
+        grabbed = reply && reply->status == XCB_GRAB_STATUS_SUCCESS;
+        std::free(reply);
+        return grabbed;
+    }
+
+    void release()
+    {
+        if (conn && grabbed)
+            xcb_ungrab_pointer(conn, XCB_CURRENT_TIME);
+        grabbed = false;
+    }
+
+    void warp(quintptr window, int x, int y)
+    {
+        if (conn && window != 0)
+            xcb_warp_pointer(conn, XCB_NONE, xcb_window_t(window), 0, 0, 0, 0, x,
+                             y);
+    }
+};
+
+XcbPointerConfiner &pointerConfiner()
+{
+    static XcbPointerConfiner confiner;
+    return confiner;
+}
+#endif
+
 
 // Protocol debugging: BAREVM_VNC_DEBUG=1
 bool vncDebug()
 {
     static const bool on = !qEnvironmentVariableIsEmpty("BAREVM_VNC_DEBUG");
+    return on;
+}
+
+// The app runs through XWayland on a Wayland session. X11 keyboard grabs are
+// poorly emulated there — grabbing the keyboard can stop key events reaching the
+// widget at all, which would make the Right Ctrl release key dead.
+bool onWaylandSession()
+{
+    static const bool on = !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")
+                           || !qEnvironmentVariableIsEmpty("WAYLAND_SOCKET");
     return on;
 }
 
@@ -67,7 +146,24 @@ qint32 be32s(const char *p)
                   | (quint32(quint8(p[2])) << 8) | quint32(quint8(p[3])));
 }
 
+// Cap on the framebuffer size we accept from the server: a bogus (or hostile)
+// ServerInit / DesktopSize must not make us allocate gigabytes.
+constexpr int kMaxFbDim = 16384;
+constexpr qint64 kMaxFbBytes = 512LL * 1024 * 1024;
+
+bool fbSizeOk(int w, int h)
+{
+    return w > 0 && h > 0 && w <= kMaxFbDim && h <= kMaxFbDim
+           && qint64(w) * h * 4 <= kMaxFbBytes;
+}
+
 } // namespace
+
+VncView::~VncView()
+{
+    if (auto *app = QCoreApplication::instance())
+        app->removeEventFilter(this);
+}
 
 VncView::VncView(QWidget *parent)
     : QWidget(parent)
@@ -92,6 +188,11 @@ VncView::VncView(QWidget *parent)
         sendFbRequest(true);
     });
 
+    // While the input is grabbed, pull the pointer back if it slipped out of
+    // the screen area (e.g. onto the bottom panel), as long as warping works.
+    m_captureTimer.setInterval(50);
+    connect(&m_captureTimer, &QTimer::timeout, this, &VncView::enforceCapture);
+
     connect(&m_sock, &QTcpSocket::connected, this, &VncView::onSocketConnected);
     connect(&m_sock, &QTcpSocket::readyRead, this, &VncView::onReadyRead);
     connect(&m_sock, &QTcpSocket::errorOccurred, this, &VncView::onSocketError);
@@ -113,6 +214,11 @@ void VncView::connectToServer(const QString &host, quint16 port)
     m_bufOff = 0;
     m_frameClock.invalidate();
     m_fbTimer.stop();
+    m_cursorValid = false;
+    m_cursor = QImage();
+    m_pointerAbsolute = true;
+    m_hasLastPos = false;
+    updateCursorVisibility();
     m_sock.abort();
     if (vncDebug())
         std::fprintf(stderr, "[vnc] connect %s:%u\n", qPrintable(host), port);
@@ -300,22 +406,27 @@ void VncView::processBuffer()
         break;
 
     case Stage::ServerInit: {
-        // Standard RFB: width(2) height(2) nameLength(4) name.
-        // QEMU additionally inserts its own 16 bytes of pixel format between
-        // height and nameLength (see ui/vnc.c: protocol_client_init →
-        // pixel_format_message) — both variants are supported.
+        // Standard RFB ServerInit: width(2), height(2), pixel-format(16),
+        // nameLength(4), name (see QEMU ui/vnc.c: protocol_client_init →
+        // pixel_format_message). A few non-standard servers omit the 16-byte
+        // pixel format, so their nameLength sits at offset 4. In a standard
+        // message those four bytes are the start of the pixel format
+        // (bits-per-pixel first), which always decodes to a huge number — that
+        // is how the two layouts are told apart.
         if (m_buf.size() < 8)
             return;
         const quint16 w = be16(m_buf.constData());
         const quint16 h = be16(m_buf.constData() + 2);
-        quint32 nameLen = quint32(be32s(m_buf.constData() + 4));
-        int nameAt = 8;
-        if (nameLen > 1024) {
-            // Looks like a QEMU extension: 16 bytes of format, then nameLength
+        const quint32 at4 = quint32(be32s(m_buf.constData() + 4));
+        quint32 nameLen = 0;
+        int nameAt = 24;
+        if (at4 <= 4096) {
+            nameLen = at4;        // short layout: no pixel format
+            nameAt = 8;
+        } else {
             if (m_buf.size() < 24)
-                return;
+                return;           // standard layout: wait for the full header
             nameLen = quint32(be32s(m_buf.constData() + 20));
-            nameAt = 24;
         }
         if (vncDebug()) {
             std::fprintf(stderr,
@@ -331,7 +442,7 @@ void VncView::processBuffer()
         if (m_buf.size() < nameAt + int(nameLen))
             return;
         m_buf.remove(0, nameAt + int(nameLen));
-        if (w == 0 || h == 0) {
+        if (!fbSizeOk(w, h)) {
             m_sock.abort();
             return;
         }
@@ -389,24 +500,82 @@ void VncView::processBuffer()
                             // QEMU writes alpha 0 in convertible mode —
                             // we set 255 so that no pixel is ever
                             // "transparent" in any rendering engine.
+                            //
+                            // Copy through bytes: m_bufOff is not guaranteed to
+                            // be 4-byte aligned (an odd-length ServerCutText
+                            // makes it odd), so a reinterpret_cast'd QRgb*
+                            // source could be misaligned.
                             const auto *src =
-                                reinterpret_cast<const QRgb *>(base() + pos);
+                                reinterpret_cast<const uchar *>(base() + pos);
                             for (int row = 0; row < h; ++row) {
                                 auto *dst = reinterpret_cast<QRgb *>(
                                     m_fb.scanLine(y + row) + qsizetype(x) * 4);
-                                const QRgb *s = src + qsizetype(row) * w;
+                                std::memcpy(dst, src + qsizetype(row) * w * 4,
+                                            size_t(w) * 4);
                                 for (int i = 0; i < w; ++i)
-                                    dst[i] = s[i] | 0xff000000u;
+                                    dst[i] |= 0xff000000u;
                             }
                         }
                         pos += need;
                     } else if (enc == -225 || enc == -223) {
                         // DesktopSize (-225) / DesktopResize (-223, QEMU)
-                        if (m_fb.size() != QSize(w, h)) {
+                        if (fbSizeOk(w, h) && m_fb.size() != QSize(w, h)) {
                             m_fb = QImage(w, h, QImage::Format_RGB32);
                             m_fb.fill(Qt::black);
                             emit serverConnected(w, h);
                         }
+                    } else if (enc == -257) {
+                        // PointerTypeChange: x is 1 for an absolute pointer
+                        // (usb-tablet), 0 for a relative one (PS/2). No pixel
+                        // data follows.
+                        m_pointerAbsolute = (x != 0);
+                        m_hasLastPos = false;
+                    } else if (enc == -314 || enc == -239) {
+                        // Cursor pseudo-encoding. x,y = hotspot, w,h = size.
+                        // AlphaCursor (-314): a Raw sub-encoding (4 bytes) then
+                        //   w*h RGBA pixels.
+                        // RichCursor (-239): w*h 32-bit pixels then a 1-bit mask.
+                        const qsizetype pix = qsizetype(w) * h * 4;
+                        const qsizetype maskRow = (w + 7) / 8;
+                        const qsizetype need = (enc == -314)
+                                                   ? 4 + pix
+                                                   : pix + maskRow * h;
+                        if (avail() < pos + need) {
+                            complete = false;
+                            break;
+                        }
+                        const auto *src =
+                            reinterpret_cast<const uchar *>(base() + pos);
+                        QImage cur(w, h, QImage::Format_ARGB32);
+                        if (enc == -314) {
+                            const uchar *px = src + 4;   // skip Raw sub-encoding
+                            for (int row = 0; row < h; ++row) {
+                                auto *d = reinterpret_cast<QRgb *>(cur.scanLine(row));
+                                for (int col = 0; col < w; ++col) {
+                                    const uchar *p = px + (qsizetype(row) * w + col) * 4;
+                                    d[col] = (uint(p[3]) << 24) | (uint(p[2]) << 16)
+                                             | (uint(p[1]) << 8) | uint(p[0]);
+                                }
+                            }
+                        } else {
+                            const uchar *mask = src + pix;
+                            for (int row = 0; row < h; ++row) {
+                                auto *d = reinterpret_cast<QRgb *>(cur.scanLine(row));
+                                for (int col = 0; col < w; ++col) {
+                                    const uchar *p = src + (qsizetype(row) * w + col) * 4;
+                                    const bool on = mask[row * maskRow + col / 8]
+                                                    & (0x80 >> (col % 8));
+                                    d[col] = on ? (0xff000000u | (uint(p[2]) << 16)
+                                                   | (uint(p[1]) << 8) | uint(p[0]))
+                                                : 0u;
+                                }
+                            }
+                        }
+                        pos += need;
+                        m_cursor = cur;
+                        m_cursorHot = QPoint(x, y);
+                        m_cursorValid = true;
+                        updateCursorVisibility();
                     } else {
                         // An encoding we did not ask for — bail out
                         m_sock.abort();
@@ -484,15 +653,25 @@ void VncView::sendPixelFormat()
 void VncView::sendEncodings()
 {
     QByteArray b;
-    b.reserve(4 + 3 * 4);
+    b.reserve(4 + 6 * 4);
     b.append(char(2));              // SetEncodings = 2
     b.append(char(0));
-    b.append(char(0)); b.append(char(3));   // count = 3 (big endian)
+    b.append(char(0)); b.append(char(6));   // count = 6 (big endian)
     b.append(char(0)); b.append(char(0)); b.append(char(0)); b.append(char(0)); // raw
     // DesktopSize = -225 (RFB standard)
     b.append(char(0xff)); b.append(char(0xff)); b.append(char(0xff)); b.append(char(0x1f));
     // DesktopResize = -223 (what QEMU calls it, see ui/vnc.h)
     b.append(char(0xff)); b.append(char(0xff)); b.append(char(0xff)); b.append(char(0x21));
+    // PointerTypeChange = -257: QEMU then tells us whether the guest pointer is
+    // absolute or relative, and expects relative deltas encoded as 0x7FFF+delta
+    // (instead of deriving them from our absolute coordinates, which cannot
+    // reach the screen edges). See QEMU ui/vnc.c pointer_event().
+    b.append(char(0xff)); b.append(char(0xff)); b.append(char(0xfe)); b.append(char(0xff));
+    // AlphaCursor = -314 / RichCursor = -239: receive the guest's hardware
+    // cursor image so a modern OS (usb-tablet) shows its own cursor instead of
+    // leaving us with only the host pointer.
+    b.append(char(0xff)); b.append(char(0xff)); b.append(char(0xfe)); b.append(char(0xc6));
+    b.append(char(0xff)); b.append(char(0xff)); b.append(char(0xff)); b.append(char(0x11));
     send(b);
 }
 
@@ -517,6 +696,24 @@ void VncView::sendPointer(int mask, int x, int y)
         return;
     x = qBound(0, x, m_fb.width() - 1);
     y = qBound(0, y, m_fb.height() - 1);
+    QByteArray b;
+    b.reserve(6);
+    b.append(char(5));             // PointerEvent = 5
+    b.append(char(mask));
+    b.append(char(x >> 8)); b.append(char(x & 0xff));
+    b.append(char(y >> 8)); b.append(char(y & 0xff));
+    send(b);
+}
+
+void VncView::sendPointerRel(int mask, int dx, int dy)
+{
+    if (m_fb.isNull())
+        return;
+    // Relative motion is carried in the same PointerEvent, centred on 0x7FFF
+    // (QEMU computes x - 0x7FFF). Used when the guest has a relative PS/2
+    // pointer and we advertised the PointerTypeChange pseudo-encoding.
+    const quint16 x = quint16(0x7fff + qBound(-0x7fff, dx, 0x7fff));
+    const quint16 y = quint16(0x7fff + qBound(-0x7fff, dy, 0x7fff));
     QByteArray b;
     b.reserve(6);
     b.append(char(5));             // PointerEvent = 5
@@ -561,12 +758,60 @@ void VncView::setInputGrab(bool on)
         return;
     m_inputGrab = on;
     if (on) {
-        grabMouse();
-        grabKeyboard();
+        // Bring the window up and give the widget focus *before* grabbing:
+        // QWidget::grabKeyboard() is silently a no-op unless the window is
+        // already active. Grabbing first (after the confirmation dialog had
+        // taken the focus) is why the grab was lost a moment later.
         activateWindow();
+        raise();
         setFocus(Qt::OtherFocusReason);
-        setCursor(Qt::BlankCursor);   // the guest draws its own cursor on screen
-        // A dialog may have stolen the focus — take it back a frame later
+
+        const QRect area = targetRect().isEmpty() ? rect() : targetRect();
+        const QPoint center = area.center();
+        const QPoint targetGlobal = mapToGlobal(center);
+
+        // Recentring warp: move the pointer and see whether it actually takes.
+        // Where warping works we keep the pointer pinned to the centre, so it
+        // can never leave the machine screen.
+        const QPoint before = QCursor::pos();
+        QCursor::setPos(targetGlobal);
+        m_captureWarp = (QCursor::pos() - targetGlobal).manhattanLength() <= 2;
+
+        // Always grab through Qt so that motion events keep reaching this widget
+        // even when the pointer is over the window chrome (menu, bottom panel).
+        grabMouse();
+        // X11 keyboard grabs are poorly emulated under XWayland and can make key
+        // events (including the Right Ctrl release) stop arriving altogether, so
+        // on a Wayland session we rely on the normal widget focus instead.
+        if (!onWaylandSession())
+            grabKeyboard();
+        // Catch the release key even if focus is on some other widget.
+        if (auto *app = QCoreApplication::instance())
+            app->installEventFilter(this);
+
+        // Additionally ask X11/XWayland to confine the pointer. It is honoured
+        // for the top-level window on most compositors (KWin included), and may
+        // cover the child widget elsewhere; either way it is only a bonus on top
+        // of the recentring warp.
+        QString confine = QStringLiteral("none");
+#if defined(Q_OS_LINUX) && defined(BAREVM_HAVE_XCB)
+        if (pointerConfiner().grab(winId()))
+            confine = QStringLiteral("widget");
+        else if (window() && pointerConfiner().grab(window()->winId()))
+            confine = QStringLiteral("window");
+#endif
+
+        if (m_captureWarp) {
+            m_virtPos = mapFromGlobal(before);
+            if (!area.contains(m_virtPos))
+                m_virtPos = center;
+            QCursor::setPos(targetGlobal);
+        }
+        emit logMessage(tr("Input captured (confinement: %1, pointer warping: %2).")
+                            .arg(confine,
+                                 m_captureWarp ? tr("yes") : tr("no")));
+        m_captureTimer.start();
+        // A dialog may still be closing — re-assert the focus a frame later.
         QTimer::singleShot(50, this, [this]() {
             if (m_inputGrab) {
                 activateWindow();
@@ -574,20 +819,82 @@ void VncView::setInputGrab(bool on)
             }
         });
     } else {
+        m_captureTimer.stop();
+        if (auto *app = QCoreApplication::instance())
+            app->removeEventFilter(this);
+#if defined(Q_OS_LINUX) && defined(BAREVM_HAVE_XCB)
+        pointerConfiner().release();
+#endif
         releaseMouse();
         releaseKeyboard();
-        unsetCursor();
+        m_captureWarp = false;
     }
+    m_hasLastPos = false;   // re-base relative tracking, avoid a jump
+    updateCursorVisibility();
     emit inputGrabChanged(on);
+}
+
+// The host pointer is hidden only while the input is captured; as soon as it is
+// released the normal cursor comes back, so releasing is visible.
+void VncView::updateCursorVisibility()
+{
+    if (m_inputGrab)
+        setCursor(Qt::BlankCursor);
+    else
+        unsetCursor();
+}
+
+// Runs a few times per second while grabbed: if the pointer has slipped out of
+// the screen area (bottom panel, menu bar) and warping is available, put it
+// back. This backs up the warp done on every mouse move.
+void VncView::enforceCapture()
+{
+    if (!m_inputGrab)
+        return;
+    // Keep the window focused so the release key keeps arriving (keyboard
+    // events need an active window; under XWayland activateWindow() is
+    // sometimes initially ignored).
+    if (window() && !window()->isActiveWindow()) {
+        window()->activateWindow();
+        window()->raise();
+        setFocus(Qt::OtherFocusReason);
+    }
+    if (!m_captureWarp)
+        return;
+    const QRect area = targetRect().isEmpty() ? rect() : targetRect();
+    if (area.contains(mapFromGlobal(QCursor::pos())))
+        return;
+    QCursor::setPos(mapToGlobal(area.center()));
+}
+
+// Application-level: release the grab on Right Ctrl even if the focus happens to
+// be on another widget of the window while captured.
+bool VncView::eventFilter(QObject *watched, QEvent *event)
+{
+    if (m_inputGrab && event->type() == QEvent::KeyPress) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        if (isReleaseKey(ke)) {
+            setInputGrab(false);
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 bool VncView::isReleaseKey(const QKeyEvent *event) const
 {
-    if (event->key() != Qt::Key_Control)
-        return false;
-    // Right Ctrl: evdev code 97 (Wayland) or X11 code 105 (XWayland/X11)
     const quint32 scan = event->nativeScanCode();
+#if defined(Q_OS_WIN)
+    // Windows reports the same scan code (0x1D) for both Ctrl keys, so either
+    // one releases the grab there.
+    return scan == 0x1d;
+#elif defined(Q_OS_MACOS)
+    return scan == 0x3e;                       // kVK_RightControl
+#else
+    // Right Ctrl: evdev code 97 or X11 keycode 105 (XWayland/X11). The key()
+    // value is not required — it can vary between platforms/plugins.
     return scan == 97 || scan == 105;
+#endif
 }
 
 void VncView::confirmInputGrab()
@@ -606,12 +913,12 @@ void VncView::confirmInputGrab()
     mb.setWindowTitle(tr("Input grab"));
     mb.setIcon(QMessageBox::Information);
     mb.setText(tr(
-        "The machine window will grab the mouse and keyboard: key presses and "
-        "cursor movement will go to the guest while the window is active.\n\n"
+        "The machine window will capture the mouse and keyboard: the pointer is "
+        "confined to the guest screen and hidden, so moving the mouse will not "
+        "let it escape the window.\n\n"
         "Release the input with the Right Ctrl key or the "
-        "\"Devices → Grab Input\" menu item.\n"
-        "Switch to another window as usual (Alt+Tab) — "
-        "the grab is released automatically."));
+        "\"Devices → Grab Input\" menu item — you can then move and resize "
+        "the window as usual."));
     auto *cb = new QCheckBox(tr("Do not warn me again"), &mb);
     mb.setCheckBox(cb);
     mb.setStandardButtons(QMessageBox::Ok | QMessageBox::Cancel);
@@ -657,6 +964,20 @@ QPoint VncView::toImage(const QPoint &widgetPos) const
                   int((widgetPos.y() - r.y()) * sy));
 }
 
+// Same mapping, but clamped to the framebuffer instead of failing: while the
+// input is grabbed the pointer may leave the widget, and the guest cursor
+// should then rest on the nearest screen edge rather than freeze.
+QPoint VncView::toImageClamped(const QPoint &widgetPos) const
+{
+    const QRect r = targetRect();
+    if (m_fb.isNull() || r.isEmpty())
+        return {-1, -1};
+    const qreal sx = qreal(m_fb.width()) / r.width();
+    const qreal sy = qreal(m_fb.height()) / r.height();
+    return QPoint(qBound(0, int((widgetPos.x() - r.x()) * sx), m_fb.width() - 1),
+                  qBound(0, int((widgetPos.y() - r.y()) * sy), m_fb.height() - 1));
+}
+
 void VncView::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
@@ -676,6 +997,19 @@ void VncView::paintEvent(QPaintEvent *)
     p.setRenderHint(QPainter::SmoothPixmapTransform, smooth);
     p.drawImage(r, m_fb);
     p.setRenderHint(QPainter::SmoothPixmapTransform, false);
+
+    // Draw the guest's hardware cursor over the frame while captured (the host
+    // pointer is hidden then — see updateCursorVisibility()). When not captured
+    // the normal host cursor is shown instead, so releasing is visible.
+    if (m_cursorValid && !m_cursor.isNull() && m_inputGrab
+        && m_pointerAbsolute && !r.isEmpty() && m_fb.width() > 0) {
+        const qreal s = qreal(r.width()) / m_fb.width();
+        const QSize cs(qMax(1, int(m_cursor.width() * s)),
+                       qMax(1, int(m_cursor.height() * s)));
+        const QPoint tl = m_localPointer
+                          - QPoint(int(m_cursorHot.x() * s), int(m_cursorHot.y() * s));
+        p.drawImage(QRect(tl, cs), m_cursor);
+    }
 }
 
 void VncView::resizeEvent(QResizeEvent *)
@@ -683,18 +1017,109 @@ void VncView::resizeEvent(QResizeEvent *)
     update();
 }
 
+void VncView::enterEvent(QEnterEvent *event)
+{
+    QWidget::enterEvent(event);
+    m_hasLastPos = false;   // do not turn the entry jump into a relative delta
+    m_pointerInside = true;
+    m_localPointer = event->position().toPoint();
+    update();
+}
+
+void VncView::leaveEvent(QEvent *event)
+{
+    QWidget::leaveEvent(event);
+    m_hasLastPos = false;
+    m_pointerInside = false;
+    update();
+}
+
+// Maps a local point to the framebuffer. While grabbed the pointer may wander
+// outside the widget, so it is clamped; otherwise a point outside the image is
+// ignored (returns -1).
+QPoint VncView::inputPosition(const QPoint &widgetPos) const
+{
+    return m_inputGrab ? toImageClamped(widgetPos) : toImage(widgetPos);
+}
+
+// In recentring-warp capture the event position is always the centre, so the
+// guest position must come from the accumulated virtual position instead.
+QPoint VncView::currentImagePos(const QPoint &widgetPos) const
+{
+    if (m_inputGrab && m_captureWarp)
+        return toImage(m_virtPos);
+    return inputPosition(widgetPos);
+}
+
 void VncView::mouseMoveEvent(QMouseEvent *event)
 {
-    const QPoint img = toImage(event->position().toPoint());
-    if (img.x() < 0)
-        return;
     int mask = 0;
     if (event->buttons() & Qt::LeftButton) mask |= 1;
     if (event->buttons() & Qt::MiddleButton) mask |= 2;
     if (event->buttons() & Qt::RightButton) mask |= 4;
     m_btnMask = mask;
+
+    m_pointerInside = true;
+    const QPoint pos = event->position().toPoint();
+
+    if (m_inputGrab && m_captureWarp) {
+        const QRect area = targetRect().isEmpty() ? rect() : targetRect();
+        const QPoint center = area.center();
+        if (pos != center) {   // centre means the echo of our own warp
+            const QPoint d = pos - center;   // motion since the last warp
+            if (!m_pointerAbsolute) {
+                QPoint df = d;
+                if (!m_fb.isNull() && area.width() > 0 && area.height() > 0) {
+                    df.setX(int(qint64(d.x()) * m_fb.width() / area.width()));
+                    df.setY(int(qint64(d.y()) * m_fb.height() / area.height()));
+                }
+                sendPointerRel(mask, df.x(), df.y());
+            } else {
+                m_virtPos += d;
+                m_virtPos.setX(qBound(area.left(), m_virtPos.x(), area.right()));
+                m_virtPos.setY(qBound(area.top(), m_virtPos.y(), area.bottom()));
+                const QPoint img = toImage(m_virtPos);
+                if (img.x() >= 0)
+                    sendPointer(mask, img.x(), img.y());
+            }
+            QCursor::setPos(mapToGlobal(center));   // confine the pointer
+        }
+        m_localPointer = m_virtPos;
+        if (m_cursorValid && m_pointerAbsolute)
+            update();
+        return;
+    }
+
+    if (pos != m_localPointer) {
+        m_localPointer = pos;
+        if (m_cursorValid && m_pointerAbsolute)
+            update();   // move the drawn guest cursor
+    }
+
+    if (!m_pointerAbsolute) {
+        // Relative guest pointer: forward the movement since the last event,
+        // scaled to framebuffer pixels. This is what lets the pointer reach the
+        // whole screen — QEMU turns it into relative PS/2 motion directly.
+        if (!m_hasLastPos) {
+            m_lastLocalPos = pos;
+            m_hasLastPos = true;
+            return;
+        }
+        QPoint d = pos - m_lastLocalPos;
+        m_lastLocalPos = pos;
+        const QRect r = targetRect();
+        if (!m_fb.isNull() && r.width() > 0 && r.height() > 0) {
+            d.setX(int(qint64(d.x()) * m_fb.width() / r.width()));
+            d.setY(int(qint64(d.y()) * m_fb.height() / r.height()));
+        }
+        sendPointerRel(mask, d.x(), d.y());
+        return;
+    }
+
+    const QPoint img = inputPosition(pos);
+    if (img.x() < 0)
+        return;
     sendPointer(mask, img.x(), img.y());
-    setCursor(Qt::ArrowCursor);
 }
 
 void VncView::mousePressEvent(QMouseEvent *event)
@@ -702,9 +1127,6 @@ void VncView::mousePressEvent(QMouseEvent *event)
     setFocus(Qt::MouseFocusReason);
     if (!m_inputGrab)
         confirmInputGrab();   // first click: dialog (if not confirmed yet)
-    const QPoint img = toImage(event->position().toPoint());
-    if (img.x() < 0)
-        return;
     int mask = m_btnMask;
     if (event->button() == Qt::LeftButton) mask |= 1;
     else if (event->button() == Qt::MiddleButton) mask |= 2;
@@ -712,12 +1134,18 @@ void VncView::mousePressEvent(QMouseEvent *event)
     else if (event->button() == Qt::XButton1) mask |= 8;
     else if (event->button() == Qt::XButton2) mask |= 16;
     m_btnMask = mask;
+    if (!m_pointerAbsolute) {
+        sendPointerRel(mask, 0, 0);   // button change only
+        return;
+    }
+    const QPoint img = currentImagePos(event->position().toPoint());
+    if (img.x() < 0)
+        return;
     sendPointer(mask, img.x(), img.y());
 }
 
 void VncView::mouseReleaseEvent(QMouseEvent *event)
 {
-    const QPoint img = toImage(event->position().toPoint());
     int mask = m_btnMask;
     if (event->button() == Qt::LeftButton) mask &= ~1;
     else if (event->button() == Qt::MiddleButton) mask &= ~2;
@@ -725,18 +1153,29 @@ void VncView::mouseReleaseEvent(QMouseEvent *event)
     else if (event->button() == Qt::XButton1) mask &= ~8;
     else if (event->button() == Qt::XButton2) mask &= ~16;
     m_btnMask = mask;
+    if (!m_pointerAbsolute) {
+        sendPointerRel(mask, 0, 0);
+        return;
+    }
+    const QPoint img = currentImagePos(event->position().toPoint());
     if (img.x() >= 0)
         sendPointer(mask, img.x(), img.y());
-    else
+    else if (m_fb.width() > 0 && m_fb.height() > 0)
         sendPointer(mask, m_fb.width() / 2, m_fb.height() / 2);
 }
 
 void VncView::wheelEvent(QWheelEvent *event)
 {
-    const QPoint img = toImage(event->position().toPoint());
+    const int bit = event->angleDelta().y() > 0 ? 8 : 16;
+    if (!m_pointerAbsolute) {
+        sendPointerRel(m_btnMask | bit, 0, 0);
+        sendPointerRel(m_btnMask, 0, 0);
+        event->accept();
+        return;
+    }
+    const QPoint img = currentImagePos(event->position().toPoint());
     if (img.x() < 0)
         return;
-    const int bit = event->angleDelta().y() > 0 ? 8 : 16;
     sendPointer(m_btnMask | bit, img.x(), img.y());
     sendPointer(m_btnMask, img.x(), img.y());
     event->accept();
@@ -744,14 +1183,23 @@ void VncView::wheelEvent(QWheelEvent *event)
 
 quint32 VncView::keysymFor(const QKeyEvent *event)
 {
-    const QString t = event->text();
-    if (!t.isEmpty()) {
-        const ushort u = t.at(0).unicode();
-        if (u >= 0x20 && u <= 0xff)
-            return u;                       // ASCII and Latin-1
-        if (u > 0xff)
-            return u;                       // everything else as-is
+    const uint u = event->text().isEmpty() ? 0u : event->text().at(0).unicode();
+
+    // With Ctrl held Qt reports the key as a C0 control character ("\x03" for
+    // Ctrl+C). The guest still wants the keysym of the underlying key — Ctrl
+    // travels as its own event — so recover it from key(), whose low byte is
+    // the ASCII code. Without this, Ctrl+<key> was silently dropped.
+    if (event->modifiers().testFlag(Qt::ControlModifier) && (u < 0x20 || u == 0x7f)) {
+        const int k = event->key();
+        if (k >= Qt::Key_Space && k <= Qt::Key_AsciiTilde)
+            return quint32(k);
     }
+
+    if (u >= 0x20 && u <= 0xff)
+        return u;                           // ASCII and Latin-1 map 1:1 to keysyms
+    if (u > 0xff)
+        return 0x01000000u | u;             // X11 "Unicode" keysym (Cyrillic etc.)
+
     switch (event->key()) {
     case Qt::Key_Return:
     case Qt::Key_Enter:      return XK_Return;
@@ -789,6 +1237,10 @@ quint32 VncView::keysymFor(const QKeyEvent *event)
 
 void VncView::keyPressEvent(QKeyEvent *event)
 {
+    if (m_inputGrab && vncDebug() && event->key() == Qt::Key_Control)
+        std::fprintf(stderr, "[vnc] Ctrl press: key=0x%x scan=%u vk=0x%x mods=0x%x\n",
+                     event->key(), event->nativeScanCode(),
+                     event->nativeVirtualKey(), int(event->modifiers()));
     // Right Ctrl releases the grab and never reaches the guest
     if (m_inputGrab && isReleaseKey(event)) {
         setInputGrab(false);
@@ -813,13 +1265,16 @@ void VncView::keyReleaseEvent(QKeyEvent *event)
     event->accept();
 }
 
-void VncView::focusOutEvent(QFocusEvent *)
+void VncView::focusOutEvent(QFocusEvent *event)
 {
+    QWidget::focusOutEvent(event);
     // Do not leave keys "held down" in the guest
     for (quint32 sym : std::as_const(m_pressedKeys))
         sendKey(false, sym);
     m_pressedKeys.clear();
-    // Losing focus (Alt+Tab etc.) releases the grab
-    if (m_inputGrab)
-        setInputGrab(false);
+    // The grab is deliberately NOT released here. Focus moving to a sibling
+    // (a menu, a just-closed dialog) fires a focus-out right after the grab is
+    // taken, which made the capture "last a second and snap back". VmWindow
+    // releases it explicitly when the whole window loses activation
+    // (see VmWindow::syncState) or when a dialog needs the input.
 }

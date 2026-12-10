@@ -1,4 +1,6 @@
-# BareVM
+# Pronin VM BareVM
+
+Version 26.12-rc2 (pre-release).
 
 A desktop front end for QEMU that reproduces the VirtualBox 6.1 interface.
 Written in C++17 with Qt 6 Widgets; virtual machines run on QEMU.
@@ -15,7 +17,7 @@ Written in C++17 with Qt 6 Widgets; virtual machines run on QEMU.
 VirtualBox 7 replaced the 6.x interface: it moved to a multi-window layout,
 rewrote the settings dialogs and dropped parts of the old workflow. VirtualBox
 6.1 is no longer maintained and does not build against current kernels and
-distributions. BareVM keeps the 6.1 layout — one main window, a machine list, a
+distributions. Pronin VM BareVM keeps the 6.1 layout — one main window, a machine list, a
 details pane, the same settings dialog — and runs the machines on QEMU.
 
 ## Features
@@ -46,7 +48,7 @@ details pane, the same settings dialog — and runs the machines on QEMU.
 
 **Guest screen**
 
-QEMU runs with `-display none -vnc 127.0.0.1:port` and BareVM draws the screen
+QEMU runs with `-display none -vnc 127.0.0.1:port` and Pronin VM BareVM draws the screen
 itself with a built-in RFB client, so the guest appears in a child window with
 its own menu bar, toolbar and a bottom panel (resolution, scaling, optical
 drive, FPS, acceleration). Keyboard and mouse are forwarded over VNC; the grab

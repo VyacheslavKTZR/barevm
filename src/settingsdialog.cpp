@@ -310,8 +310,9 @@ QWidget *VmSettingsDialog::buildSystemPage()
 
         m_pointing = new QComboBox(t);
         fillCombo(m_pointing,
-                  {{tr("USB Tablet (recommended)"), QStringLiteral("tablet")},
-                   {tr("PS/2"), QStringLiteral("ps2")}},
+                  {{tr("Auto (by OS type)"), QStringLiteral("auto")},
+                   {tr("USB Tablet (recommended)"), QStringLiteral("tablet")},
+                   {tr("PS/2 (needed by DOS, TempleOS)"), QStringLiteral("ps2")}},
                   m_cfg.pointing);
 
         m_uefi = new QCheckBox(tr("Enable EFI (special OSes only)"), t);
@@ -436,7 +437,7 @@ QWidget *VmSettingsDialog::buildDisplayPage()
 
     m_displayMode = new QComboBox(page);
     fillCombo(m_displayMode,
-              {{tr("Built-in BareVM window (screen drawn by us)"),
+              {{tr("Built-in Pronin VM BareVM window (screen drawn by us)"),
                 QStringLiteral("barevm")},
                {tr("QEMU window (needed for 3D acceleration)"), QStringLiteral("qemu")}},
               m_cfg.displayMode);

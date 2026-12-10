@@ -20,6 +20,12 @@ public:
 
     void attach();
 
+    // Keep the window's copy of the configuration in sync after the settings
+    // dialog changed it (e.g. opened from this window while the machine runs).
+    void setConfig(const VmConfig &cfg);
+    // Close without the "machine is still running" prompt (application exit).
+    void prepareShutdown();
+
 signals:
     void configChanged(VmConfig cfg);
     void requestSettings(const QString &vmId);
@@ -85,4 +91,5 @@ private:
     QString m_cdDevice;      // "ide1-cd0" — learned from info block
     int m_frames = 0;
     int m_fps = 0;
+    bool m_shuttingDown = false;   // closing because the app is quitting
 };

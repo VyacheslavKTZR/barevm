@@ -61,7 +61,7 @@ struct VmConfig {
     QString extraArgs;
     QString displayMode = QStringLiteral("barevm"); // barevm (our window) | qemu (QEMU's window)
     bool useKvm = true;                             // hardware virtualization (if available)
-    QString pointing = QStringLiteral("tablet");     // tablet (USB) | ps2
+    QString pointing = QStringLiteral("auto");       // auto (by OS) | tablet (USB) | ps2
 
     QString loadSnapshot;                           // snapshot to load at boot (one-shot)
     QString snapshotContext;                        // settings the snapshot was taken with
